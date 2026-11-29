@@ -16,7 +16,7 @@ from app.config import settings
 from app.database import Base, engine
 from app.main import app
 from app.ml.model_registry import model_registry
-from app.models import DetectionBox, Prediction
+from app.models import Batch, BatchInspection, DetectionBox, Prediction
 from app.database import SessionLocal
 from app.services import prediction_service as prediction_module
 from app.services.csv_service import CSV_FIELDS
@@ -163,6 +163,49 @@ def test_save_batch_groups_inspections_and_prevents_duplicate_membership(client)
     assert client.post("/api/v1/batches", json={"inspection_ids": [999999]}).status_code == 404
     assert client.delete(f"/api/v1/predictions/{ids[0]}").status_code == 409
     assert client.get(f"/api/v1/predictions/{ids[0]}").status_code == 200
+
+
+def test_batch_history_paginates_and_filters_whole_batches(client):
+    install_models(grid_boxes(1, size=80, origin=40), clean_clf=cleanliness())
+    first = upload(client, name="first.png").json()
+    second = upload(client, name="second.png").json()
+    unsaved = upload(client, name="unsaved.png").json()
+    first_batch = client.post("/api/v1/batches", json={"inspection_ids": [first["id"]]}).json()
+    second_batch = client.post("/api/v1/batches", json={"inspection_ids": [second["id"]]}).json()
+
+    page = client.get("/api/v1/batches/history", params={"limit": 1}).json()
+    assert page["total"] == 2
+    assert page["totals"]["inspections"] == 2
+    assert page["totals"]["eggs"] == 2
+    assert page["items"][0]["id"] == second_batch["id"]
+    assert page["items"][0]["inspections"][0]["id"] == second["id"]
+    next_page = client.get("/api/v1/batches/history", params={"skip": 1, "limit": 1}).json()
+    assert next_page["items"][0]["id"] == first_batch["id"]
+    assert client.get("/api/v1/batches/history", params={"search": "first.png"}).json()["total"] == 1
+    assert client.get("/api/v1/batches/history", params={"search": unsaved["file_name"]}).json()["total"] == 0
+    assert client.get("/api/v1/batches/history", params={"decision": "Needs Review"}).json()["total"] == 2
+    assert client.get("/api/v1/batches/history", params={"review_reason": "cleanliness_unapproved"}).json()["total"] == 2
+    assert client.get("/api/v1/batches/history", params={"decision": "Reject"}).json()["total"] == 0
+    assert client.get("/api/v1/batches/history", params={"since": "2099-01-01T00:00:00"}).json()["total"] == 0
+    assert client.get("/api/v1/batches/history", params={"decision": "invalid"}).status_code == 422
+
+
+def test_batch_history_does_not_stop_at_100(client):
+    install_models(grid_boxes(1, size=80, origin=40), clean_clf=cleanliness())
+    original = upload(client).json()
+    with SessionLocal() as db:
+        source = db.get(Prediction, original["id"])
+        for index in range(101):
+            prediction = Prediction(user_id=source.user_id, file_name=f"batch-{index}.png",
+                                    file_path="unused", file_type="png", status="completed")
+            db.add(prediction)
+            db.flush()
+            db.add(Batch(user_id=source.user_id, inspections=[BatchInspection(prediction_id=prediction.id)]))
+        db.commit()
+    result = client.get("/api/v1/batches/history", params={"skip": 100, "limit": 5}).json()
+    assert result["total"] == 101
+    assert len(result["items"]) == 1
+    assert result["totals"]["inspections"] == 101
 
 
 def test_delete_removes_row_and_files(client):
